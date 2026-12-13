@@ -15,7 +15,7 @@ import (
 
 var (
 	db      *pgxpool.Pool
-	words   []string
+	words   = map[string][]string{} // país -> palabras de 5 letras normalizadas
 	origin  = getenv("ALLOWED_ORIGIN", "*")
 	lima, _ = time.LoadLocation("America/Lima")
 	epoch   = time.Date(2026, 1, 1, 0, 0, 0, 0, lima)
@@ -28,36 +28,64 @@ func getenv(k, d string) string {
 	return d
 }
 
+func normalize(s string) []rune {
+	s = strings.ToLower(strings.TrimSpace(s))
+	rep := strings.NewReplacer("á", "a", "é", "e", "í", "i", "ó", "o", "ú", "u", "ü", "u")
+	return []rune(rep.Replace(s))
+}
+
 func main() {
 	ctx := context.Background()
+	dbURL := os.Getenv("DATABASE_URL")
+	if dbURL == "" {
+		log.Fatal("falta DATABASE_URL")
+	}
+
 	var err error
-	db, err = pgxpool.New(ctx, os.Getenv("DATABASE_URL"))
+	db, err = pgxpool.New(ctx, dbURL)
 	if err != nil {
 		log.Fatal(err)
 	}
-	rows, err := db.Query(ctx, "SELECT word FROM words ORDER BY id")
+	defer db.Close()
+
+	rows, err := db.Query(ctx, "SELECT country, word FROM words ORDER BY id")
 	if err != nil {
 		log.Fatal(err)
 	}
+	defer rows.Close()
+
 	for rows.Next() {
-		var w string
-		rows.Scan(&w)
-		words = append(words, w)
+		var c, w string
+		if err := rows.Scan(&c, &w); err != nil {
+			log.Fatal(err)
+		}
+		c = strings.ToLower(strings.TrimSpace(c))
+		nw := string(normalize(w))
+		if c != "" && len([]rune(nw)) == 5 {
+			words[c] = append(words[c], nw)
+		}
 	}
-	rows.Close()
+	if err := rows.Err(); err != nil {
+		log.Fatal(err)
+	}
 	if len(words) == 0 {
-		log.Fatal("no hay palabras: ejecuta schema.sql")
+		log.Fatal("no hay palabras válidas: ejecuta paises.sql")
 	}
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /api/health", func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("ok")) })
+	mux.HandleFunc("GET /api/health", func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte("ok"))
+	})
+	mux.HandleFunc("GET /api/countries", countries)
 	mux.HandleFunc("GET /api/daily", daily)
 	mux.HandleFunc("POST /api/guess", guess)
 	mux.HandleFunc("POST /api/result", saveResult)
 	mux.HandleFunc("GET /api/leaderboard", leaderboard)
+	mux.HandleFunc("GET /api/rank", rank)
 
-	log.Println("escuchando en :" + getenv("PORT", "8080"))
-	log.Fatal(http.ListenAndServe(":"+getenv("PORT", "8080"), cors(mux)))
+	port := getenv("PORT", "8080")
+	log.Println("escuchando en :" + port)
+	log.Fatal(http.ListenAndServe(":"+port, cors(mux)))
 }
 
 func cors(next http.Handler) http.Handler {
@@ -79,22 +107,47 @@ func dayIndex() int {
 	return int(today.Sub(epoch).Hours() / 24)
 }
 
-func answer() string { return words[dayIndex()%len(words)] }
+func hasCountry(country string) bool {
+	c := strings.ToLower(strings.TrimSpace(country))
+	return len(words[c]) > 0
+}
+
+// Palabra del día de un país (false si el país no existe o no tiene palabras).
+func answer(country string) (string, bool) {
+	c := strings.ToLower(strings.TrimSpace(country))
+	ws := words[c]
+	if len(ws) == 0 {
+		return "", false
+	}
+	idx := dayIndex() % len(ws)
+	if idx < 0 {
+		idx += len(ws)
+	}
+	return ws[idx], true
+}
 
 func writeJSON(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(code)
-	json.NewEncoder(w).Encode(v)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func bad(w http.ResponseWriter, msg string) {
+	writeJSON(w, 400, map[string]string{"error": msg})
+}
+
+func countries(w http.ResponseWriter, r *http.Request) {
+	list := make([]string, 0, len(words))
+	for c, ws := range words {
+		if len(ws) > 0 {
+			list = append(list, c)
+		}
+	}
+	writeJSON(w, 200, map[string]any{"countries": list})
 }
 
 func daily(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]int{"day": dayIndex() + 1})
-}
-
-func normalize(s string) []rune {
-	s = strings.ToLower(strings.TrimSpace(s))
-	rep := strings.NewReplacer("á", "a", "é", "e", "í", "i", "ó", "o", "ú", "u", "ü", "u")
-	return []rune(rep.Replace(s))
 }
 
 func evaluate(ans, g []rune) []string {
@@ -125,24 +178,31 @@ func guess(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Guess   string `json:"guess"`
 		Attempt int    `json:"attempt"`
+		Country string `json:"country"`
 	}
 	if json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024)).Decode(&req) != nil {
-		writeJSON(w, 400, map[string]string{"error": "solicitud inválida"})
+		bad(w, "solicitud inválida")
+		return
+	}
+	country := strings.ToLower(strings.TrimSpace(req.Country))
+	ans, ok := answer(country)
+	if !ok {
+		bad(w, "país no disponible")
 		return
 	}
 	g := normalize(req.Guess)
 	if len(g) != 5 {
-		writeJSON(w, 400, map[string]string{"error": "deben ser 5 letras"})
+		bad(w, "deben ser 5 letras")
 		return
 	}
 	for _, c := range g {
 		if !(c >= 'a' && c <= 'z') && c != 'ñ' {
-			writeJSON(w, 400, map[string]string{"error": "solo letras"})
+			bad(w, "solo letras")
 			return
 		}
 	}
-	ans := answer()
-	res := evaluate([]rune(ans), g)
+	ansRunes := []rune(ans)
+	res := evaluate(ansRunes, g)
 	solved := string(g) == ans
 	out := map[string]any{"result": res, "solved": solved}
 	if !solved && req.Attempt >= 6 {
@@ -155,12 +215,18 @@ func saveResult(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		PlayerID string `json:"player_id"`
 		Nickname string `json:"nickname"`
+		Country  string `json:"country"`
 		Attempts int    `json:"attempts"`
 		Solved   bool   `json:"solved"`
 	}
 	if json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024)).Decode(&req) != nil ||
 		len(req.PlayerID) < 8 || len(req.PlayerID) > 64 || req.Attempts < 1 || req.Attempts > 6 {
-		writeJSON(w, 400, map[string]string{"error": "solicitud inválida"})
+		bad(w, "solicitud inválida")
+		return
+	}
+	country := strings.ToLower(strings.TrimSpace(req.Country))
+	if !hasCountry(country) {
+		bad(w, "país no disponible")
 		return
 	}
 	nick := strings.TrimSpace(req.Nickname)
@@ -171,9 +237,9 @@ func saveResult(w http.ResponseWriter, r *http.Request) {
 		nick = string(rn[:16])
 	}
 	_, err := db.Exec(r.Context(),
-		`INSERT INTO results (player_id, nickname, day, attempts, solved)
-		 VALUES ($1,$2,$3,$4,$5) ON CONFLICT (player_id, day) DO NOTHING`,
-		req.PlayerID, nick, dayIndex()+1, req.Attempts, req.Solved)
+		`INSERT INTO results (player_id, nickname, country, day, attempts, solved)
+		 VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (player_id, country, day) DO NOTHING`,
+		req.PlayerID, nick, country, dayIndex()+1, req.Attempts, req.Solved)
 	if err != nil {
 		log.Println(err)
 		writeJSON(w, 500, map[string]string{"error": "no se pudo guardar"})
@@ -183,9 +249,16 @@ func saveResult(w http.ResponseWriter, r *http.Request) {
 }
 
 func leaderboard(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	country := strings.ToLower(strings.TrimSpace(q.Get("country")))
+	if !hasCountry(country) {
+		bad(w, "país no disponible")
+		return
+	}
 	rows, err := db.Query(r.Context(),
-		`SELECT nickname, attempts FROM results
-		 WHERE day=$1 AND solved ORDER BY attempts, created_at LIMIT 20`, dayIndex()+1)
+		`SELECT nickname, attempts, player_id=$3 FROM results
+		 WHERE day=$1 AND country=$2 AND solved ORDER BY attempts, created_at LIMIT 20`,
+		dayIndex()+1, country, q.Get("player_id"))
 	if err != nil {
 		writeJSON(w, 500, map[string]string{"error": "error"})
 		return
@@ -194,12 +267,37 @@ func leaderboard(w http.ResponseWriter, r *http.Request) {
 	type row struct {
 		Nickname string `json:"nickname"`
 		Attempts int    `json:"attempts"`
+		Me       bool   `json:"me"`
 	}
 	list := []row{}
 	for rows.Next() {
 		var x row
-		rows.Scan(&x.Nickname, &x.Attempts)
-		list = append(list, x)
+		if err := rows.Scan(&x.Nickname, &x.Attempts, &x.Me); err == nil {
+			list = append(list, x)
+		}
 	}
 	writeJSON(w, 200, list)
+}
+
+func rank(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	country := strings.ToLower(strings.TrimSpace(q.Get("country")))
+	if !hasCountry(country) {
+		bad(w, "país no disponible")
+		return
+	}
+	var pos, total int
+	err := db.QueryRow(r.Context(),
+		`SELECT s.pos, s.total FROM (
+		   SELECT player_id,
+		          ROW_NUMBER() OVER (ORDER BY attempts, created_at) AS pos,
+		          COUNT(*) OVER () AS total
+		   FROM results WHERE day=$1 AND country=$2 AND solved
+		 ) s WHERE s.player_id=$3`,
+		dayIndex()+1, country, q.Get("player_id")).Scan(&pos, &total)
+	if err != nil {
+		writeJSON(w, 200, map[string]int{"rank": 0, "total": 0})
+		return
+	}
+	writeJSON(w, 200, map[string]int{"rank": pos, "total": total})
 }
