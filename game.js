@@ -1,5 +1,5 @@
 (()=>{
-const API="https://TU-SERVICIO.onrender.com"; // ⚠️ cambia por tu URL de Render (sin barra final)
+const API="https://backend-go-blogger.onrender.com"; // ⚠️ cambia por tu URL de Render (sin barra final)
 const root=document.getElementById("pp"),q=s=>root.querySelector(s);
 const KB=["qwertyuiop","asdfghjklñ","⏎zxcvbnm⌫"],M={correct:"ok",present:"pr",absent:"no"};
 const MSG=["","¡Suertudo! 🍀","¡Qué máquina! 🚀","¡Bravazo! 👏","¡Bacán! 😎","¡Uf, raspando! 😅","¡De pelos! 😮‍💨"];
