@@ -3,9 +3,11 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"hash/fnv"
 	"log"
 	"net/http"
 	"os"
+	"sort"
 	"strings"
 	"time"
 	_ "time/tzdata"
@@ -15,7 +17,7 @@ import (
 
 var (
 	db      *pgxpool.Pool
-	words   = map[string][]string{} // país -> palabras de 5 letras normalizadas
+	words   = map[string][]string{}
 	origin  = getenv("ALLOWED_ORIGIN", "*")
 	lima, _ = time.LoadLocation("America/Lima")
 	epoch   = time.Date(2026, 1, 1, 0, 0, 0, 0, lima)
@@ -69,7 +71,7 @@ func main() {
 		log.Fatal(err)
 	}
 	if len(words) == 0 {
-		log.Fatal("no hay palabras válidas: ejecuta paises.sql")
+		log.Fatal("no hay palabras válidas")
 	}
 
 	mux := http.NewServeMux()
@@ -112,14 +114,23 @@ func hasCountry(country string) bool {
 	return len(words[c]) > 0
 }
 
-// Palabra del día de un país (false si el país no existe o no tiene palabras).
-func answer(country string) (string, bool) {
+// Selecciona palabra determinística por día o pseudo-aleatoria por ronda (seed > 0)
+func answer(country string, seed int) (string, bool) {
 	c := strings.ToLower(strings.TrimSpace(country))
 	ws := words[c]
 	if len(ws) == 0 {
 		return "", false
 	}
-	idx := dayIndex() % len(ws)
+	if seed <= 0 {
+		idx := dayIndex() % len(ws)
+		if idx < 0 {
+			idx += len(ws)
+		}
+		return ws[idx], true
+	}
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(c))
+	idx := (int(h.Sum32()) + dayIndex()*31 + seed*97) % len(ws)
 	if idx < 0 {
 		idx += len(ws)
 	}
@@ -143,6 +154,7 @@ func countries(w http.ResponseWriter, r *http.Request) {
 			list = append(list, c)
 		}
 	}
+	sort.Strings(list)
 	writeJSON(w, 200, map[string]any{"countries": list})
 }
 
@@ -179,13 +191,14 @@ func guess(w http.ResponseWriter, r *http.Request) {
 		Guess   string `json:"guess"`
 		Attempt int    `json:"attempt"`
 		Country string `json:"country"`
+		Seed    int    `json:"seed"`
 	}
 	if json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024)).Decode(&req) != nil {
 		bad(w, "solicitud inválida")
 		return
 	}
 	country := strings.ToLower(strings.TrimSpace(req.Country))
-	ans, ok := answer(country)
+	ans, ok := answer(country, req.Seed)
 	if !ok {
 		bad(w, "país no disponible")
 		return
@@ -236,9 +249,14 @@ func saveResult(w http.ResponseWriter, r *http.Request) {
 	if rn := []rune(nick); len(rn) > 16 {
 		nick = string(rn[:16])
 	}
+	// Si ya jugó hoy, actualiza su apodo o mejora sus intentos si resolvió en menos pasos
 	_, err := db.Exec(r.Context(),
 		`INSERT INTO results (player_id, nickname, country, day, attempts, solved)
-		 VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (player_id, country, day) DO NOTHING`,
+		 VALUES ($1,$2,$3,$4,$5,$6)
+		 ON CONFLICT (player_id, country, day)
+		 DO UPDATE SET
+		   nickname = EXCLUDED.nickname,
+		   attempts = LEAST(results.attempts, EXCLUDED.attempts)`,
 		req.PlayerID, nick, country, dayIndex()+1, req.Attempts, req.Solved)
 	if err != nil {
 		log.Println(err)
@@ -257,7 +275,7 @@ func leaderboard(w http.ResponseWriter, r *http.Request) {
 	}
 	rows, err := db.Query(r.Context(),
 		`SELECT nickname, attempts, player_id=$3 FROM results
-		 WHERE day=$1 AND country=$2 AND solved ORDER BY attempts, created_at LIMIT 20`,
+		 WHERE day=$1 AND country=$2 AND solved ORDER BY attempts ASC, created_at ASC LIMIT 20`,
 		dayIndex()+1, country, q.Get("player_id"))
 	if err != nil {
 		writeJSON(w, 500, map[string]string{"error": "error"})
@@ -290,7 +308,7 @@ func rank(w http.ResponseWriter, r *http.Request) {
 	err := db.QueryRow(r.Context(),
 		`SELECT s.pos, s.total FROM (
 		   SELECT player_id,
-		          ROW_NUMBER() OVER (ORDER BY attempts, created_at) AS pos,
+		          ROW_NUMBER() OVER (ORDER BY attempts ASC, created_at ASC) AS pos,
 		          COUNT(*) OVER () AS total
 		   FROM results WHERE day=$1 AND country=$2 AND solved
 		 ) s WHERE s.player_id=$3`,
